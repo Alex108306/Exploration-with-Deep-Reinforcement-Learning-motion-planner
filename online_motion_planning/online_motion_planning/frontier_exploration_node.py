@@ -761,8 +761,12 @@ class FrontierExplorationNode(Node):
 
         for idx, cluster in enumerate(clusters):
             centroid = self.cluster_centroid(cluster)
-            cx_world = self.origin.position.x + (centroid[0] + 0.5) * self.resolution
-            cy_world = self.origin.position.y + (centroid[1] + 0.5) * self.resolution
+            if self.mode == 'sim':
+                cx_world = self.origin.position.x + (centroid[1] + 0.5) * self.resolution
+                cy_world = self.origin.position.y + (centroid[0] + 0.5) * self.resolution
+            else:
+                cx_world = self.origin.position.x + (centroid[0] + 0.5) * self.resolution
+                cy_world = self.origin.position.y + (centroid[1] + 0.5) * self.resolution
 
             point_marker = Marker()
             point_marker.header.frame_id = frame_id
@@ -833,8 +837,12 @@ class FrontierExplorationNode(Node):
 
         for x_idx, y_idx in frontier_cells:
             p = Point()
-            p.x = self.origin.position.x + (x_idx + 0.5) * self.resolution
-            p.y = self.origin.position.y + (y_idx + 0.5) * self.resolution
+            if self.mode == 'sim':
+                p.y = self.origin.position.x + (x_idx + 0.5) * self.resolution
+                p.x = self.origin.position.y + (y_idx + 0.5) * self.resolution
+            else:
+                p.x = self.origin.position.x + (x_idx + 0.5) * self.resolution
+                p.y = self.origin.position.y + (y_idx + 0.5) * self.resolution
             p.z = 0.02
             points_marker.points.append(p)
 

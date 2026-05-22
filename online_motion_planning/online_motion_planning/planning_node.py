@@ -3,7 +3,7 @@ from rclpy.node import Node
 
 from nav_msgs.msg import Odometry, OccupancyGrid, Path
 from sensor_msgs.msg import JointState, Imu, LaserScan
-from geometry_msgs.msg import PoseStamped, Twist, TransformStamped
+from geometry_msgs.msg import PoseStamped, Twist, TransformStamped, Point as GeometryPoint
 from visualization_msgs.msg import Marker, MarkerArray
 from std_msgs.msg import Float64MultiArray, String
 
@@ -84,6 +84,116 @@ class PlanningNode(Node):
         # Start spin up flag
         self.spin_up_flag = None
     
+    def _grid_to_world_point(self, grid_x, grid_y):
+        p = GeometryPoint()
+        p.x = float(grid_x) * self.resolution_map + self.origin_map.position.x
+        p.y = float(grid_y) * self.resolution_map + self.origin_map.position.y
+        p.z = 0.05
+        return p
+
+    def publish_rrt_visualization(self, G_vertex, G_edge):
+        if (
+            self.path is None
+            or self.resolution_map is None
+            or self.origin_map is None
+        ):
+            return
+
+        frame_id = "odom" if self.mode == "real" else "world_enu"
+        stamp = self.get_clock().now().to_msg()
+        marker_array = MarkerArray()
+
+        # Clear previous markers so old trees/paths don't linger in RViz.
+        clear_marker = Marker()
+        clear_marker.header.frame_id = frame_id
+        clear_marker.header.stamp = stamp
+        clear_marker.action = Marker.DELETEALL
+        marker_array.markers.append(clear_marker)
+
+        # RRT tree edges as a single LINE_LIST (each pair of points = one edge).
+        tree_marker = Marker()
+        tree_marker.header.frame_id = frame_id
+        tree_marker.header.stamp = stamp
+        tree_marker.ns = "rrt_tree"
+        tree_marker.id = 0
+        tree_marker.type = Marker.LINE_LIST
+        tree_marker.action = Marker.ADD
+        tree_marker.scale.x = 0.02
+        tree_marker.color.r = 0.3
+        tree_marker.color.g = 0.6
+        tree_marker.color.b = 1.0
+        tree_marker.color.a = 0.6
+        tree_marker.pose.orientation.w = 1.0
+        for parent_id, child_id in G_edge:
+            if parent_id is None or parent_id >= len(G_vertex) or child_id >= len(G_vertex):
+                continue
+            parent = G_vertex[parent_id]
+            child = G_vertex[child_id]
+            tree_marker.points.append(self._grid_to_world_point(parent.x, parent.y))
+            tree_marker.points.append(self._grid_to_world_point(child.x, child.y))
+        marker_array.markers.append(tree_marker)
+
+        # Smoothed path as a series of CYLINDER tubes (one per segment).
+        tube_diameter = 0.06
+        world_path = [
+            self._grid_to_world_point(gx, gy)
+            for gx, gy in zip(self.path[0], self.path[1])
+        ]
+        for i in range(len(world_path) - 1):
+            p1, p2 = world_path[i], world_path[i + 1]
+            dx, dy = p2.x - p1.x, p2.y - p1.y
+            length = math.sqrt(dx * dx + dy * dy)
+            if length < 1e-6:
+                continue
+            seg = Marker()
+            seg.header.frame_id = frame_id
+            seg.header.stamp = stamp
+            seg.ns = "rrt_path"
+            seg.id = i
+            seg.type = Marker.CYLINDER
+            seg.action = Marker.ADD
+            seg.scale.x = tube_diameter
+            seg.scale.y = tube_diameter
+            seg.scale.z = length
+            seg.color.r = 1.0
+            seg.color.g = 0.0
+            seg.color.b = 0.0
+            seg.color.a = 1.0
+            seg.pose.position.x = (p1.x + p2.x) / 2.0
+            seg.pose.position.y = (p1.y + p2.y) / 2.0
+            seg.pose.position.z = 0.0
+            # Rotate cylinder's local +Z to align with the segment direction.
+            # Axis = Z x dir_unit = (-dy/L, dx/L, 0); angle = 90 deg.
+            half_angle = math.pi / 4.0
+            sin_h = math.sin(half_angle)
+            seg.pose.orientation.x = sin_h * (-dy / length)
+            seg.pose.orientation.y = sin_h * (dx / length)
+            seg.pose.orientation.z = 0.0
+            seg.pose.orientation.w = math.cos(half_angle)
+            marker_array.markers.append(seg)
+
+        # Waypoints as a SPHERE_LIST sitting on top of the path line.
+        waypoint_marker = Marker()
+        waypoint_marker.header.frame_id = frame_id
+        waypoint_marker.header.stamp = stamp
+        waypoint_marker.ns = "rrt_waypoints"
+        waypoint_marker.id = 2
+        waypoint_marker.type = Marker.SPHERE_LIST
+        waypoint_marker.action = Marker.ADD
+        waypoint_marker.scale.x = 0.12
+        waypoint_marker.scale.y = 0.12
+        waypoint_marker.scale.z = 0.12
+        waypoint_marker.color.r = 0.0
+        waypoint_marker.color.g = 1.0
+        waypoint_marker.color.b = 0.0
+        waypoint_marker.color.a = 1.0
+        waypoint_marker.pose.orientation.w = 1.0
+        for grid_x, grid_y in zip(self.path[0], self.path[1]):
+            waypoint_marker.points.append(self._grid_to_world_point(grid_x, grid_y))
+        marker_array.markers.append(waypoint_marker)
+
+        self.marker_pub.publish(marker_array)
+
     def save_debug_outputs(self):
         if (
             self.inflated_grid_map is None
@@ -356,6 +466,7 @@ class PlanningNode(Node):
             else:
                 path_msg.header.stamp = self.get_clock().now().to_msg()
             self.path_pub.publish(path_msg)
+            self.publish_rrt_visualization(path_converge[0], path_converge[1])
             self.publish_goal_feedback("path_ready")
             # Receive the path, unpause the controller and save debug outputs
             req = SetBool.Request()

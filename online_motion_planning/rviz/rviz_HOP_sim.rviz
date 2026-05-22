@@ -65,15 +65,6 @@ Visualization Manager:
         Expand Link Details: false
         Expand Tree: false
         Link Tree Style: Links in Alphabetic Order
-        base_footprint:
-          Alpha: 1
-          Show Axes: false
-          Show Trail: false
-        base_link:
-          Alpha: 1
-          Show Axes: false
-          Show Trail: false
-          Value: true
         camera_accel_frame:
           Alpha: 1
           Show Axes: false
@@ -131,93 +122,102 @@ Visualization Manager:
           Show Axes: false
           Show Trail: false
           Value: true
-        cliff_sensor_front_link:
+        turtlebot/base_footprint:
           Alpha: 1
           Show Axes: false
           Show Trail: false
-        cliff_sensor_left_link:
-          Alpha: 1
-          Show Axes: false
-          Show Trail: false
-        cliff_sensor_right_link:
-          Alpha: 1
-          Show Axes: false
-          Show Trail: false
-        imu:
-          Alpha: 1
-          Show Axes: false
-          Show Trail: false
-        plates_link:
+        turtlebot/base_link:
           Alpha: 1
           Show Axes: false
           Show Trail: false
           Value: true
-        rplidar:
+        turtlebot/cliff_sensor_front_link:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+        turtlebot/cliff_sensor_left_link:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+        turtlebot/cliff_sensor_right_link:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+        turtlebot/imu:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+        turtlebot/plates_link:
           Alpha: 1
           Show Axes: false
           Show Trail: false
           Value: true
-        swiftpro/link1:
+        turtlebot/rplidar:
           Alpha: 1
           Show Axes: false
           Show Trail: false
           Value: true
-        swiftpro/link2:
+        turtlebot/swiftpro/link1:
           Alpha: 1
           Show Axes: false
           Show Trail: false
           Value: true
-        swiftpro/link3:
+        turtlebot/swiftpro/link2:
           Alpha: 1
           Show Axes: false
           Show Trail: false
           Value: true
-        swiftpro/link4:
+        turtlebot/swiftpro/link3:
           Alpha: 1
           Show Axes: false
           Show Trail: false
           Value: true
-        swiftpro/link5:
+        turtlebot/swiftpro/link4:
           Alpha: 1
           Show Axes: false
           Show Trail: false
           Value: true
-        swiftpro/link6:
+        turtlebot/swiftpro/link5:
           Alpha: 1
           Show Axes: false
           Show Trail: false
           Value: true
-        swiftpro/link7:
+        turtlebot/swiftpro/link6:
           Alpha: 1
           Show Axes: false
           Show Trail: false
           Value: true
-        swiftpro/link8A:
+        turtlebot/swiftpro/link7:
           Alpha: 1
           Show Axes: false
           Show Trail: false
           Value: true
-        swiftpro/link8B:
+        turtlebot/swiftpro/link8A:
           Alpha: 1
           Show Axes: false
           Show Trail: false
           Value: true
-        swiftpro/link9:
+        turtlebot/swiftpro/link8B:
           Alpha: 1
           Show Axes: false
           Show Trail: false
           Value: true
-        swiftpro/manipulator_base_link:
+        turtlebot/swiftpro/link9:
           Alpha: 1
           Show Axes: false
           Show Trail: false
           Value: true
-        wheel_left_link:
+        turtlebot/swiftpro/manipulator_base_link:
           Alpha: 1
           Show Axes: false
           Show Trail: false
           Value: true
-        wheel_right_link:
+        turtlebot/wheel_left_link:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        turtlebot/wheel_right_link:
           Alpha: 1
           Show Axes: false
           Show Trail: false
@@ -245,9 +245,9 @@ Visualization Manager:
       Enabled: true
       Invert Rainbow: false
       Max Color: 255; 255; 255
-      Max Intensity: 47
+      Max Intensity: 1
       Min Color: 0; 0; 0
-      Min Intensity: 0
+      Min Intensity: 1
       Name: RPLidar
       Position Transformer: XYZ
       Selectable: true
@@ -330,33 +330,44 @@ Visualization Manager:
         Reliability Policy: Reliable
         Value: /goal_pose
       Value: true
-    - Alpha: 1
-      Buffer Length: 1
-      Class: rviz_default_plugins/Path
-      Color: 25; 255; 0
+    - Class: rviz_default_plugins/MarkerArray
       Enabled: true
-      Head Diameter: 0.30000001192092896
-      Head Length: 0.20000000298023224
-      Length: 0.30000001192092896
-      Line Style: Lines
-      Line Width: 0.029999999329447746
-      Name: Path
-      Offset:
-        X: 0
-        Y: 0
-        Z: 0
-      Pose Color: 255; 85; 255
-      Pose Style: None
-      Radius: 0.029999999329447746
-      Shaft Diameter: 0.10000000149011612
-      Shaft Length: 0.10000000149011612
+      Name: MarkerArray
+      Namespaces:
+        rrt_path: true
+        rrt_tree: true
+        rrt_waypoints: true
       Topic:
         Depth: 5
         Durability Policy: Volatile
-        Filter size: 10
         History Policy: Keep Last
         Reliability Policy: Reliable
-        Value: /planned_path
+        Value: /visualization_marker_array
+      Value: true
+    - Class: rviz_default_plugins/MarkerArray
+      Enabled: true
+      Name: MarkerArray
+      Namespaces:
+        frontier_cells: true
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /frontier_cells
+      Value: true
+    - Class: rviz_default_plugins/MarkerArray
+      Enabled: true
+      Name: MarkerArray
+      Namespaces:
+        frontier_cluster_centroid_labels: true
+        frontier_cluster_centroids: true
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /frontier_centroids
       Value: true
   Enabled: true
   Global Options:
@@ -404,7 +415,7 @@ Visualization Manager:
   Views:
     Current:
       Class: rviz_default_plugins/Orbit
-      Distance: 4.089430809020996
+      Distance: 9.04042911529541
       Enable Stereo Rendering:
         Stereo Eye Separation: 0.05999999865889549
         Stereo Focal Distance: 1
@@ -440,5 +451,5 @@ Window Geometry:
   Views:
     collapsed: false
   Width: 1441
-  X: 216
-  Y: 35
+  X: 266
+  Y: 90

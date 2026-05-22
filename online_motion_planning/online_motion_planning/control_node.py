@@ -24,8 +24,12 @@ from PIL import Image
 
 from math import atan2
 import math
+import os
 
-MODEL_PATH = "/home/elchina/Documents/Exploration-with-Deep-Reinforcement-Learning-motion-planner/Models/sac_turtlebot2_real_robot_ver_9.zip"
+MODEL_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "..", "..", "Models", "sac_turtlebot2_real_robot_ver_9.zip",
+)
 
 # C-like mode "defines" (toggle here, not via ROS args):
 # - Set exactly one mode to True.
