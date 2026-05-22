@@ -4,8 +4,9 @@ from collections import deque
 import numpy as np
 import rclpy
 from geometry_msgs.msg import Point, PoseStamped, Twist
-from nav_msgs.msg import OccupancyGrid, Odometry
+from nav_msgs.msg import OccupancyGrid, Odometry, Path
 from rclpy.node import Node
+from sensor_msgs.msg import Imu
 from std_msgs.msg import String
 from visualization_msgs.msg import Marker, MarkerArray
 
@@ -31,8 +32,14 @@ class FrontierExplorationNode(Node):
         self.odom_sub = self.create_subscription(
             Odometry, "/turtlebot/odom", self.odom_callback, 10
         )
+        self.imu_sub = self.create_subscription(
+            Imu, "/turtlebot/imu", self.imu_callback, 10
+        )
         self.goal_feedback_sub = self.create_subscription(
             String, "/goal_feedback", self.goal_feedback_callback, 10
+        )
+        self.path_sub = self.create_subscription(
+            Path, "/planned_path", self.path_ready_callback, 10
         )
         self.goal_pub = self.create_publisher(PoseStamped, "/goal_pose", 10)
         self.cmd_vel_pub = self.create_publisher(Twist, "/turtlebot/cmd_vel", 10)
@@ -55,13 +62,18 @@ class FrontierExplorationNode(Node):
         self.odom_frame = "world_enu"
         self.robot_xy = None
         self.robot_yaw = None
+        self.odom_yaw = None
+        self.imu_yaw = None
+        self.imu_yaw_available = False
+        # Real-robot heading fusion: weighted circular mean of IMU and odom yaw.
+        self.real_yaw_mix_imu_weight = 0.7
 
         # Goal selection settings
         if self.mode == "real":
             self.min_goal_distance_cells = 20
-            self.goal_reached_distance_m = 0.05
+            self.goal_reached_distance_m = 0.25
             self.goal_timeout_sec = 30
-            self.blacklist_duration_sec = 10
+            self.blacklist_duration_sec = 25
             self.blacklist_radius_cells = 6
             self.progress_check_sec = 20.0
             self.min_progress_m = 0.03
@@ -99,9 +111,13 @@ class FrontierExplorationNode(Node):
         self.active_goal_world = None
         self.active_goal_cell = None
         self.active_goal_cluster = None
+        self.active_goal_token = None
         self.last_published_goal_cell = None
+        self.active_goal_path_ready = False
+        self.active_goal_publish_time = None
         self.active_goal_time = None
         self.goal_start_robot_xy = None
+        self.planner_response_timeout_sec = 30 if self.mode == "real" else 15.0
         
 
         # Avoid repeatedly choosing unreachable goals.
@@ -113,7 +129,7 @@ class FrontierExplorationNode(Node):
         self.frontier_marker_scale_m = 0.04
 
         # Startup spin is handled by online_motion_planning_node (single cmd_vel owner).
-        self.startup_spin_enabled = self.mode == "real"
+        self.startup_spin_enabled = True
         self.startup_spin_done = not self.startup_spin_enabled
         self.startup_spin_started = False
         self.startup_spin_start_time = None
@@ -148,10 +164,39 @@ class FrontierExplorationNode(Node):
         q = msg.pose.pose.orientation
         siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
         cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
-        self.robot_yaw = math.atan2(siny_cosp, cosy_cosp)
+        self.odom_yaw = math.atan2(siny_cosp, cosy_cosp)
+        self.update_fused_yaw()
+
+    def imu_callback(self, msg: Imu):
+        q = msg.orientation
+        siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
+        cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+        self.imu_yaw = math.atan2(siny_cosp, cosy_cosp)
+        self.imu_yaw_available = True
+        self.update_fused_yaw()
+
+    def update_fused_yaw(self):
+        if self.mode == "real":
+            if self.odom_yaw is not None and self.imu_yaw is not None:
+                w_imu = self.real_yaw_mix_imu_weight
+                w_odom = 1.0 - w_imu
+                # Circular weighted average to avoid wrap-around artifacts near +/-pi.
+                s = w_imu * math.sin(self.imu_yaw) + w_odom * math.sin(self.odom_yaw)
+                c = w_imu * math.cos(self.imu_yaw) + w_odom * math.cos(self.odom_yaw)
+                self.robot_yaw = math.atan2(s, c)
+            elif self.imu_yaw is not None:
+                self.robot_yaw = self.imu_yaw
+            elif self.odom_yaw is not None:
+                self.robot_yaw = self.odom_yaw
+        else:
+            # Keep simulation heading stable by preferring odom yaw.
+            if self.odom_yaw is not None:
+                self.robot_yaw = self.odom_yaw
+            elif self.imu_yaw is not None:
+                self.robot_yaw = self.imu_yaw
 
     def goal_feedback_callback(self, msg: String):
-        feedback = msg.data.strip().lower()
+        feedback, token = self.parse_feedback(msg.data)
         if feedback == "startup_spin_done":
             if not self.startup_spin_done:
                 self.startup_spin_done = True
@@ -159,9 +204,48 @@ class FrontierExplorationNode(Node):
                     "Startup spin completion received; frontier goal publishing enabled."
                 )
             return
-        if feedback not in ("goal_invalid", "no_path"):
+        if feedback == "path_ready":
+            if (
+                token is not None
+                and self.active_goal_token is not None
+                and token != self.active_goal_token
+            ):
+                return
+            if (
+                self.active_goal_world is not None
+                and not self.active_goal_path_ready
+            ):
+                self.active_goal_path_ready = True
+                self.active_goal_time = self.get_clock().now()
+                self.goal_start_robot_xy = self.robot_xy
+                self.get_logger().info(
+                    "Planner reported path_ready; enabling progress/timeout checks for active goal."
+                )
+            return
+        if feedback == "goal_reached":
+            if self.active_goal_world is None:
+                return
+            if (
+                token is not None
+                and self.active_goal_token is not None
+                and token != self.active_goal_token
+            ):
+                return
+            self.get_logger().info(
+                "Controller reported goal_reached; selecting next frontier goal immediately."
+            )
+            self.reset_active_goal()
+            self.update_goal()
+            return
+        if feedback not in ("goal_invalid", "no_path", "start_invalid"):
             return
         if self.active_goal_world is None:
+            return
+        if (
+            token is not None
+            and self.active_goal_token is not None
+            and token != self.active_goal_token
+        ):
             return
 
         self.get_logger().info(
@@ -177,6 +261,25 @@ class FrontierExplorationNode(Node):
         # Trigger immediate reselection instead of waiting for next timer tick.
         self.update_goal()
 
+    def path_ready_callback(self, msg: Path):
+        # Redundant path-ready handshake using the actual planned path topic.
+        if len(msg.poses) == 0:
+            return
+        path_token = (int(msg.header.stamp.sec), int(msg.header.stamp.nanosec))
+        if self.active_goal_world is None or self.active_goal_path_ready:
+            return
+        if (
+            self.active_goal_token is not None
+            and path_token != self.active_goal_token
+        ):
+            return
+        self.active_goal_path_ready = True
+        self.active_goal_time = self.get_clock().now()
+        self.goal_start_robot_xy = self.robot_xy
+        self.get_logger().info(
+            "Received non-empty /planned_path; enabling progress/timeout checks for active goal."
+        )
+
     def is_free(self, value: int) -> bool:
         return value >= 0 and value <= self.free_threshold
 
@@ -185,6 +288,16 @@ class FrontierExplorationNode(Node):
 
     def now_seconds(self):
         return self.get_clock().now().nanoseconds / 1e9
+
+    def parse_feedback(self, feedback_raw: str):
+        raw = feedback_raw.strip().lower()
+        parts = raw.split("|")
+        if len(parts) == 3:
+            try:
+                return parts[0], (int(parts[1]), int(parts[2]))
+            except ValueError:
+                return parts[0], None
+        return raw, None
 
     def get_neighbors_8(self, x_idx: int, y_idx: int):
         neighbors = []
@@ -756,11 +869,15 @@ class FrontierExplorationNode(Node):
         goal_msg.pose.position.z = 0.0
         goal_msg.pose.orientation.w = 1.0
         self.goal_pub.publish(goal_msg)
+        return (int(goal_msg.header.stamp.sec), int(goal_msg.header.stamp.nanosec))
 
     def reset_active_goal(self):
         self.active_goal_world = None
         self.active_goal_cell = None
         self.active_goal_cluster = None
+        self.active_goal_token = None
+        self.active_goal_path_ready = False
+        self.active_goal_publish_time = None
         self.active_goal_time = None
         self.goal_start_robot_xy = None
 
@@ -781,6 +898,19 @@ class FrontierExplorationNode(Node):
 
         # Keep current goal until reached, but reset if it times out.
         if self.active_goal_world is not None:
+            if not self.active_goal_path_ready:
+                if self.active_goal_publish_time is None:
+                    self.active_goal_publish_time = self.now_seconds()
+                wait_elapsed = self.now_seconds() - self.active_goal_publish_time
+                if wait_elapsed > self.planner_response_timeout_sec:
+                    self.get_logger().warn(
+                        "No planned path received for active goal within %.1fs; selecting a new goal."
+                        % self.planner_response_timeout_sec
+                    )
+                    self.reset_active_goal()
+                else:
+                    return
+
             if self.is_goal_reached():
                 self.get_logger().info("Frontier goal reached, selecting next goal.")
                 self.reset_active_goal()
@@ -805,7 +935,7 @@ class FrontierExplorationNode(Node):
                     if progress < self.min_progress_m:
                         if self.is_still_aligning_heading_to_goal():
                             self.get_logger().info(
-                                "Low linear progress but still turning toward goal heading; keeping current goal."
+                                "Low linear progress with high heading error; keeping current goal."
                             )
                             return
                         self.get_logger().info(
@@ -860,13 +990,16 @@ class FrontierExplorationNode(Node):
             return
 
         goal_world = self.cell_to_world(goal_cell[0], goal_cell[1])
-        self.publish_goal(goal_world)
+        goal_token = self.publish_goal(goal_world)
         self.active_goal_world = goal_world
         self.active_goal_cell = goal_cell
         self.active_goal_cluster = list(source_cluster) if source_cluster is not None else None
+        self.active_goal_token = goal_token
         self.last_published_goal_cell = goal_cell
-        self.active_goal_time = self.get_clock().now()
-        self.goal_start_robot_xy = self.robot_xy
+        self.active_goal_path_ready = False
+        self.active_goal_publish_time = self.now_seconds()
+        self.active_goal_time = None
+        self.goal_start_robot_xy = None
         self.get_logger().info(
             "Published frontier goal x=%.3f y=%.3f (cell=%s)"
             % (goal_world[0], goal_world[1], str(goal_cell))

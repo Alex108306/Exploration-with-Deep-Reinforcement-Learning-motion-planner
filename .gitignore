@@ -1,0 +1,30 @@
+# ROS 2 / colcon build artifacts
+/build/
+/install/
+/log/
+
+# Python virtual environments
+/HOP_env/
+/.venv/
+/venv/
+/env/
+
+# Python cache and packaging artifacts
+__pycache__/
+*.py[cod]
+*.so
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# IDE/editor settings
+.vscode/
+.idea/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+online_motion_planning/cmdoutput.txt
+online_motion_planningworks_real_sim.zip
