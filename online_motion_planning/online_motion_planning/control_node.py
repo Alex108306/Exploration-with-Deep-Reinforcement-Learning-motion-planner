@@ -25,7 +25,15 @@ from PIL import Image
 from math import atan2
 import math
 
-MODEL_PATH = "/home/giang/IFROS/Hands_on_Planning/lab_1_ws/src/Models/sac_turtlebot2_real_robot_ver_8.zip"
+MODEL_PATH = "/home/elchina/Documents/Exploration-with-Deep-Reinforcement-Learning-motion-planner/Models/sac_turtlebot2_real_robot_ver_9.zip"
+
+# C-like mode "defines" (toggle here, not via ROS args):
+# - Set exactly one mode to True.
+ML_NAV = True
+SIMPLE_NAV = False
+
+if ML_NAV == SIMPLE_NAV:
+    raise RuntimeError("Exactly one of ML_NAV or SIMPLE_NAV must be True.")
 
 def quaternion_to_yaw(q):
     """Extract yaw (theta) from geometry_msgs quaternion (x, y, z, w)."""
@@ -157,16 +165,18 @@ class MotionPlanningNode(Node):
 
         # Initialize robot radius
         self.robot_radius = 0.15
-        self.max_linear_velocity = 0.35
+        self.max_linear_velocity = 0.25
         self.max_angular_velocity = 0.7
         self.max_lidar_range = 10.0
         self.kv = 0.5
         self.kw = 0.5
+        self.goal_reached_distance_m = 0.25
 
         # Initialize robot pose and goal pose
         self.robot_pose = None
         self.robot_yaw = None 
         self.goal_pose = None
+        self.active_path_token = None
 
         # Path variable
         self.path = None
@@ -176,8 +186,13 @@ class MotionPlanningNode(Node):
         self.robot_vel = Twist()
         self.look_forward = 0.2
 
-        # Load the pre-trained SAC model
-        self.model = SAC.load(MODEL_PATH, custom_objects={"features_extractor_class": LidarFeatureExtractor})
+        # Load SAC model only when ML navigation mode is enabled.
+        self.model = None
+        if ML_NAV:
+            self.model = SAC.load(
+                MODEL_PATH,
+                custom_objects={"features_extractor_class": LidarFeatureExtractor},
+            )
         self.lidar_ranges = None
         self.last_action = np.array([0.0, 0.0])
         self.robot_vel_obs = np.array([0.0, 0.0])
@@ -199,8 +214,8 @@ class MotionPlanningNode(Node):
         self.angular_vel_buffer = np.zeros(self.vel_buffer_size)
         self.vel_buffer_index = 0
 
-        # One-time startup spin in real mode to reduce LiDAR blind spots.
-        self.startup_spin_enabled = self.mode == "sim"
+        # One-time startup spin before frontier exploration starts (both sim and real).
+        self.startup_spin_enabled = True
         self.startup_spin_done = not self.startup_spin_enabled
         self.startup_spin_target_rad = 2.0 * math.pi
         self.startup_spin_angular_speed = 0.6
@@ -209,6 +224,17 @@ class MotionPlanningNode(Node):
         self.startup_spin_announced = False
         self.startup_spin_completed_announced = False
         self.startup_spin_feedback_sent = False
+        self.debug_control_log_counter = 0
+        self.control_state = "INIT"
+        self.state_log_counter = 0
+        self.state_heartbeat_period = 40  # 40 * 0.05s = 2s
+
+        if ML_NAV:
+            self.get_logger().info(
+                f"\033[92m[NAV_MODE] ML_NAV enabled. Model loaded from: {MODEL_PATH}\033[0m"
+            )
+        else:
+            self.get_logger().info("\033[92m[NAV_MODE] SIMPLE_NAV enabled.\033[0m")
     
     def publish_goal_feedback(self, feedback: str):
         msg = String()
@@ -256,11 +282,34 @@ class MotionPlanningNode(Node):
     def path_receive(self, msg):
         path = msg
         self.path = np.array([[pose.pose.position.x, pose.pose.position.y] for pose in path.poses])
+        self.active_path_token = (int(msg.header.stamp.sec), int(msg.header.stamp.nanosec))
         self.path_index = 0
         if self.robot_pose is not None:
             self.current_waypoint = np.array([self.robot_pose[0], self.robot_pose[1]])
         elif len(self.path) > 0:
             self.current_waypoint = np.array([self.path[0][0], self.path[0][1]])
+
+    def publish_goal_reached_feedback(self):
+        msg = String()
+        if self.active_path_token is not None:
+            msg.data = "goal_reached|%d|%d" % (
+                self.active_path_token[0],
+                self.active_path_token[1],
+            )
+        else:
+            msg.data = "goal_reached"
+        self.goal_feedback_pub.publish(msg)
+
+    def update_control_state(self, new_state):
+        if self.control_state != new_state:
+            self.control_state = new_state
+            self.state_log_counter = 0
+            self.get_logger().info(f"Controller state: {new_state}")
+            return
+
+        self.state_log_counter += 1
+        if self.state_log_counter % self.state_heartbeat_period == 0:
+            self.get_logger().info(f"Controller state: {new_state}")
     
     def pause_callback(self, request, response):
         self.is_paused = request.data
@@ -289,11 +338,8 @@ class MotionPlanningNode(Node):
                 self.publish_start_spin_flag("done")
                 self.startup_spin_feedback_sent = True
         
-        if self.mode == 'real':
-            self.publish_start_spin_flag("done")
-        
         if self.is_paused:
-            self.get_logger().info("Pause")
+            self.update_control_state("PAUSED")
             self.path_index = 0
             self.path = None
             self.current_waypoint = None
@@ -303,9 +349,10 @@ class MotionPlanningNode(Node):
             self.vel_pub.publish(self.robot_vel)
             return
         elif self.path is None or self.robot_pose is None:
+            self.update_control_state("IDLE")
             return
         else:
-            self.get_logger().info("Running")
+            self.update_control_state("RUNNING")
             x, y = self.robot_pose[0], self.robot_pose[1]
             x_g, y_g = self.path[-1][0], self.path[-1][1]
             if self.path_index == len(self.path) - 1:
@@ -324,13 +371,15 @@ class MotionPlanningNode(Node):
             x_g_r = x_g - x
             y_g_r = y_g - y
 
-            if np.linalg.norm([x_g_r, y_g_r]) < 0.1:
+            if np.linalg.norm([x_g_r, y_g_r]) < self.goal_reached_distance_m:
                 self.goal_pose = None
                 self.path_index = 0
                 self.path = None
                 self.robot_vel.linear.x = 0.0
                 self.robot_vel.angular.z = 0.0
                 self.vel_pub.publish(self.robot_vel)
+                self.publish_goal_reached_feedback()
+                self.active_path_token = None
                 self.get_logger().info('Goal reached!')
                 return
             
@@ -351,41 +400,66 @@ class MotionPlanningNode(Node):
                 'state': state,
                 'lidar': self.lidar_ranges
             }
-            # velocity = self.model.predict(obs, deterministic=True)[0]
-            angle_diff = desired_yaw - theta
-            angle_diff = wrap_to_pi(angle_diff) # Normalize to [-pi, pi]
-            angle_diff = math.atan2(math.sin(angle_diff), math.cos(angle_diff))
-            w = min(self.kw * angle_diff, self.max_angular_velocity)
-            
+            if ML_NAV:
+                velocity = self.model.predict(obs, deterministic=True)[0]
 
-            # Only move forward if we are roughly facing the right way
-            if abs(angle_diff) <= 0.3:
-                v = min(self.kv * dist, self.max_linear_velocity)
+                if self.mode == "real":
+                    # Real-robot tuning from the original commented working section:
+                    # add small action bias, then smooth commands with moving average.
+                    linear_velocity = (
+                        float(np.clip(velocity[0], -1.0, 1.0)) * self.max_linear_velocity
+                        + np.sign(velocity[0]) * 0.005
+                    )
+                    angular_velocity = (
+                        float(np.clip(velocity[1], -1.0, 1.0)) * self.max_angular_velocity
+                        + np.sign(velocity[1]) * 0.45
+                    )
+
+                    self.linear_vel_buffer[self.vel_buffer_index] = linear_velocity
+                    self.angular_vel_buffer[self.vel_buffer_index] = angular_velocity
+                    self.vel_buffer_index = (self.vel_buffer_index + 1) % self.vel_buffer_size
+
+                    linear_velocity_avg = np.mean(self.linear_vel_buffer)
+                    angular_velocity_avg = np.mean(self.angular_vel_buffer)
+
+                    self.robot_vel.linear.x = float(linear_velocity_avg)
+                    self.robot_vel.angular.z = float(angular_velocity_avg)
+                    # Keep state consistent with original intent: remove bias in stored last action.
+                    self.last_action[0] = linear_velocity_avg - np.sign(linear_velocity_avg) * 0.005
+                    self.last_action[1] = angular_velocity_avg - np.sign(angular_velocity_avg) * 0.4
+                else:
+                    linear_velocity = float(np.clip(velocity[0], -1.0, 1.0)) * self.max_linear_velocity
+                    angular_velocity = float(np.clip(velocity[1], -1.0, 1.0)) * self.max_angular_velocity
+                    self.robot_vel.linear.x = linear_velocity
+                    self.robot_vel.angular.z = angular_velocity
+                    self.last_action[0] = linear_velocity
+                    self.last_action[1] = angular_velocity
+
+                self.debug_control_log_counter += 1
+                if self.debug_control_log_counter % 20 == 0:
+                    self.get_logger().info(
+                        "\033[92m[ML_NAV] action=[%.3f, %.3f], cmd_vel=[%.3f, %.3f]\033[0m"
+                        % (
+                            float(velocity[0]),
+                            float(velocity[1]),
+                            self.robot_vel.linear.x,
+                            self.robot_vel.angular.z,
+                        )
+                    )
             else:
-                v = 0.0 # Pivot in place
-            # linear_velocity = float(velocity[0]) * LIN_VEL_MAX + np.sign(velocity[0]) * 0.01 # add small bias to encourage movement
-            # angular_velocity = float(velocity[1]) * ANG_VEL_MAX + np.sign(velocity[1]) * 0.5 # add small bias to encourage movement
+                angle_diff = desired_yaw - theta
+                angle_diff = wrap_to_pi(angle_diff) # Normalize to [-pi, pi]
+                angle_diff = math.atan2(math.sin(angle_diff), math.cos(angle_diff))
+                w = min(self.kw * angle_diff, self.max_angular_velocity)
 
-            # linear_velocity = float(velocity[0]) * self.max_linear_velocity + np.sign(velocity[0]) * 0.005 # add small bias to encourage movement
-            # angular_velocity = float(velocity[1]) * self.max_angular_velocity + np.sign(velocity[1]) * 0.4 # add small bias to encourage movement
+                # Only move forward if we are roughly facing the right way
+                if abs(angle_diff) <= 0.3:
+                    v = min(self.kv * dist, self.max_linear_velocity)
+                else:
+                    v = 0.0 # Pivot in place
 
-            # # Update moving average buffer
-            # self.linear_vel_buffer[self.vel_buffer_index] = linear_velocity
-            # self.angular_vel_buffer[self.vel_buffer_index] = angular_velocity
-            # self.vel_buffer_index = (self.vel_buffer_index + 1) % self.vel_buffer_size
-
-            # linear_velocity_avg = np.mean(self.linear_vel_buffer)
-            # angular_velocity_avg = np.mean(self.angular_vel_buffer)
-
-            # self.robot_vel.linear.x = float(linear_velocity_avg)
-            # self.robot_vel.angular.z = float(angular_velocity_avg)
-            # self.last_action[0] = linear_velocity_avg - np.sign(linear_velocity_avg) * 0.005 # remove bias for next state
-            # self.last_action[1] = angular_velocity_avg - np.sign(angular_velocity_avg) * 0.4 # remove bias for next state
-
-            # self.get_logger().info(f"{linear_velocity_avg}, {angular_velocity_avg}")
-
-            self.robot_vel.linear.x = float(v)   # add small bias to encourage movement
-            self.robot_vel.angular.z = float(w)   # add small bias to encourage movement
+                self.robot_vel.linear.x = float(v)
+                self.robot_vel.angular.z = float(w)
 
             self.vel_pub.publish(self.robot_vel)
 

@@ -39,7 +39,18 @@ def calculate_distance(path, states):
 
 class RRT_Star:
 
-    def __init__(self, grid_map, K, delta_q, p, max_distance, q_start, q_goal):
+    def __init__(
+        self,
+        grid_map,
+        K,
+        delta_q,
+        p,
+        max_distance,
+        q_start,
+        q_goal,
+        relaxed_start_cell=None,
+        start_collision_relax_radius_cells=0,
+    ):
         self.c_space = grid_map
         self.K = K
         self.delta_q = delta_q
@@ -47,6 +58,14 @@ class RRT_Star:
         self.max_distance = max_distance
         self.q_start = q_start
         self.q_goal = q_goal
+        self.relaxed_start_cell = (
+            (int(relaxed_start_cell[0]), int(relaxed_start_cell[1]))
+            if relaxed_start_cell is not None
+            else None
+        )
+        self.start_collision_relax_radius_cells = max(
+            0, int(start_collision_relax_radius_cells)
+        )
 
     def run_RRT_Star(self):
         current_iter = 0
@@ -227,14 +246,36 @@ class RRT_Star:
         return right_segment_free
     
     def POINT_COLLIDED(self, q, c_space):
-        if q.x < 0 or q.x > c_space.shape[0] or q.y < 0 or q.y > c_space.shape[1]:
-            return True
         x = round(q.x)
         y = round(q.y)
-        if x == c_space.shape[0] - 1 or y == c_space.shape[1] - 1:
-            return c_space[x][y] == 1
-        
-        return c_space[x][y] == 1 or c_space[x+1][y] == 1 or c_space[x+1][y+1] == 1 or c_space[x][y+1] == 1 # round up error compensation
+
+        width = c_space.shape[0]
+        height = c_space.shape[1]
+
+        def in_bounds(ix, iy):
+            return 0 <= ix < width and 0 <= iy < height
+
+        if not in_bounds(x, y):
+            return True
+
+        # Relax collision checking around the active start seed to avoid
+        # immediate failures due to tiny inflated occupancy artifacts.
+        if self.relaxed_start_cell is not None:
+            sx, sy = self.relaxed_start_cell
+            if (
+                abs(x - sx) <= self.start_collision_relax_radius_cells
+                and abs(y - sy) <= self.start_collision_relax_radius_cells
+            ):
+                return c_space[x][y] == 1
+
+        # Default strict 2x2 check (round-up compensation).
+        neighbors = [(x, y), (x + 1, y), (x + 1, y + 1), (x, y + 1)]
+        for nx, ny in neighbors:
+            if not in_bounds(nx, ny):
+                return True
+            if c_space[nx][ny] == 1:
+                return True
+        return False
 
     def DISTANCE(self, q_new, q_goal):
         return q_goal.dist(q_new)

@@ -64,6 +64,7 @@ class PlanningNode(Node):
         # Initialize robot pose and goal pose
         self.robot_pose = None
         self.goal_pose = None
+        self.active_goal_stamp = None
 
         # Initialize RRT* parameters
         self.K = 20000
@@ -71,6 +72,10 @@ class PlanningNode(Node):
         self.p = 0.2
         self.max_range = 20
         self.rrt_start_seed_search_radius_cells = 16 if self.mode == "real" else 4
+        # Near-start collision relaxation radius:
+        # avoid immediate replanning loops caused by tiny inflated occupancy artifacts
+        # around the robot's current cell.
+        self.start_collision_relax_radius_cells = 3
 
         # Path variable
         self.path = None
@@ -87,64 +92,67 @@ class PlanningNode(Node):
             or self.goal_pose is None
         ):
             return
-        
-        inflated_grid_map = self.inflated_grid_map.copy().T
 
-        output_dir = FsPath("/home/giang/IFROS/Hands_on_Planning/lab_1_ws/debug_outputs")
-        output_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            inflated_grid_map = self.inflated_grid_map.copy().T
 
-        # 1. Save the exact inflated grid for numeric inspection
-        np.save(output_dir / "inflated_grid.npy", inflated_grid_map)
-        np.savetxt(
-            output_dir / "inflated_grid.csv",
-            inflated_grid_map.astype(int),
-            fmt="%d",
-            delimiter=",",
-        )
+            output_dir = FsPath.home() / ".ros" / "online_motion_planning_debug_outputs"
+            output_dir.mkdir(parents=True, exist_ok=True)
 
-        # 2. Save the waypoints in both grid and world coordinates
-        with open(output_dir / "path_waypoints.csv", "w", newline="") as csv_file:
-            writer = csv.writer(csv_file)
-            writer.writerow(["id", "grid_x", "grid_y", "world_x", "world_y"])
+            # 1. Save the exact inflated grid for numeric inspection
+            np.save(output_dir / "inflated_grid.npy", inflated_grid_map)
+            np.savetxt(
+                output_dir / "inflated_grid.csv",
+                inflated_grid_map.astype(int),
+                fmt="%d",
+                delimiter=",",
+            )
 
-            for idx, (grid_x, grid_y) in enumerate(zip(self.path[0], self.path[1])):
-                world_x = grid_x * self.resolution_map + self.origin_map.position.x
-                world_y = grid_y * self.resolution_map + self.origin_map.position.y
-                writer.writerow([idx, grid_x, grid_y, world_x, world_y])
+            # 2. Save the waypoints in both grid and world coordinates
+            with open(output_dir / "path_waypoints.csv", "w", newline="") as csv_file:
+                writer = csv.writer(csv_file)
+                writer.writerow(["id", "grid_x", "grid_y", "world_x", "world_y"])
 
-        # 3. Save an image overlay of map + start + goal + path
-        # Transpose only for visualization so image axes are (x, y)
-        grid_vis = inflated_grid_map
-        img = np.where(grid_vis > 0.5, 0, 255).astype(np.uint8)
-        image = Image.fromarray(img, mode="L").convert("RGB")
-        draw = ImageDraw.Draw(image)
+                for idx, (grid_x, grid_y) in enumerate(zip(self.path[0], self.path[1])):
+                    world_x = grid_x * self.resolution_map + self.origin_map.position.x
+                    world_y = grid_y * self.resolution_map + self.origin_map.position.y
+                    writer.writerow([idx, grid_x, grid_y, world_x, world_y])
 
-        start_x, start_y = self.to_index(
-            self.robot_pose.pose.pose.position.x,
-            self.robot_pose.pose.pose.position.y,
-        )
-        goal_x, goal_y = self.to_index(
-            self.goal_pose.position.x,
-            self.goal_pose.position.y,
-        )
+            # 3. Save an image overlay of map + start + goal + path
+            # Transpose only for visualization so image axes are (x, y)
+            grid_vis = inflated_grid_map
+            img = np.where(grid_vis > 0.5, 0, 255).astype(np.uint8)
+            image = Image.fromarray(img, mode="L").convert("RGB")
+            draw = ImageDraw.Draw(image)
 
-        radius = 3
-        draw.ellipse(
-            (start_x - radius, start_y - radius, start_x + radius, start_y + radius),
-            fill=(0, 255, 0),
-        )
-        draw.ellipse(
-            (goal_x - radius, goal_y - radius, goal_x + radius, goal_y + radius),
-            fill=(255, 0, 0),
-        )
+            start_x, start_y = self.to_index(
+                self.robot_pose.pose.pose.position.x,
+                self.robot_pose.pose.pose.position.y,
+            )
+            goal_x, goal_y = self.to_index(
+                self.goal_pose.position.x,
+                self.goal_pose.position.y,
+            )
 
-        path_pixels = [(int(x), int(y)) for x, y in zip(self.path[0], self.path[1])]
-        if len(path_pixels) > 1:
-            draw.line(path_pixels, fill=(0, 0, 255), width=1)
+            radius = 3
+            draw.ellipse(
+                (start_x - radius, start_y - radius, start_x + radius, start_y + radius),
+                fill=(0, 255, 0),
+            )
+            draw.ellipse(
+                (goal_x - radius, goal_y - radius, goal_x + radius, goal_y + radius),
+                fill=(255, 0, 0),
+            )
 
-        image.save(output_dir / "inflated_grid_with_path.png")
+            path_pixels = [(int(x), int(y)) for x, y in zip(self.path[0], self.path[1])]
+            if len(path_pixels) > 1:
+                draw.line(path_pixels, fill=(0, 0, 255), width=1)
 
-        self.get_logger().info(f"Saved debug outputs in: {output_dir}")
+            image.save(output_dir / "inflated_grid_with_path.png")
+
+            self.get_logger().info(f"Saved debug outputs in: {output_dir}")
+        except Exception as exc:
+            self.get_logger().warn(f"Skipping debug output save due to error: {exc}")
 
     def to_index(self, x, y):
         x = int((x - self.origin_map.position.x) / self.resolution_map)
@@ -153,14 +161,28 @@ class PlanningNode(Node):
 
     def is_valid(self, x, y):
         cell_x, cell_y = self.to_index(x, y)
-        if self.inflated_grid_map[cell_x, cell_y] <= 0.5:
-            return True
-        else:
+        if self.inflated_grid_map is None:
             return False
+
+        # Keep goal validity check in the same grid convention used by planner/RRT.
+        planner_grid = self.inflated_grid_map.T if self.mode == "real" else self.inflated_grid_map
+
+        if (
+            cell_x < 0
+            or cell_y < 0
+            or cell_x >= planner_grid.shape[0]
+            or cell_y >= planner_grid.shape[1]
+        ):
+            return False
+
+        return planner_grid[cell_x, cell_y] <= 0.5
     
     def publish_goal_feedback(self, feedback: str):
         msg = String()
-        msg.data = feedback
+        if self.active_goal_stamp is not None:
+            msg.data = f"{feedback}|{self.active_goal_stamp.sec}|{self.active_goal_stamp.nanosec}"
+        else:
+            msg.data = feedback
         self.goal_feedback_pub.publish(msg)
     
     def find_nearest_rrt_start_seed(self, start_cell, planner_grid):
@@ -258,6 +280,7 @@ class PlanningNode(Node):
     
     def goal_callback(self, msg):
         self.goal_pose = msg.pose
+        self.active_goal_stamp = msg.header.stamp
         if self.grid_map is None or self.robot_pose is None:
             self.get_logger().info('Waiting for grid map and robot pose to be available...')
             return
@@ -294,7 +317,17 @@ class PlanningNode(Node):
             start = Point(start_seed[0], start_seed[1])
             goal = Point(goal_pose[0], goal_pose[1])
 
-            rrt_star = RRT_Star(grid_map=inflated_grid_map, K=self.K, delta_q=self.delta_q, p=self.p, max_distance=self.max_range, q_start=start, q_goal=goal)
+            rrt_star = RRT_Star(
+                grid_map=inflated_grid_map,
+                K=self.K,
+                delta_q=self.delta_q,
+                p=self.p,
+                max_distance=self.max_range,
+                q_start=start,
+                q_goal=goal,
+                relaxed_start_cell=start_seed,
+                start_collision_relax_radius_cells=self.start_collision_relax_radius_cells,
+            )
             _, path_converge, edge_goal = rrt_star.run_RRT_Star()
             self.get_logger().info("Complete Planning")
             if len(edge_goal) == 0:
@@ -318,7 +351,12 @@ class PlanningNode(Node):
                 path_msg.header.frame_id = "odom"
             else:
                 path_msg.header.frame_id = "world_enu"
+            if self.active_goal_stamp is not None:
+                path_msg.header.stamp = self.active_goal_stamp
+            else:
+                path_msg.header.stamp = self.get_clock().now().to_msg()
             self.path_pub.publish(path_msg)
+            self.publish_goal_feedback("path_ready")
             # Receive the path, unpause the controller and save debug outputs
             req = SetBool.Request()
             req.data = False
@@ -369,7 +407,36 @@ class PlanningNode(Node):
         grid_map = self.inflated_grid_map.copy()
         if self.mode == "real":
             grid_map = grid_map.T
-        return grid_map[x][y] == 1 or grid_map[x+1][y] == 1 or grid_map[x+1][y+1] == 1 or grid_map[x][y+1] == 1 # round up error compensation
+        width = grid_map.shape[0]
+        height = grid_map.shape[1]
+
+        def in_bounds(ix, iy):
+            return 0 <= ix < width and 0 <= iy < height
+
+        if not in_bounds(x, y):
+            return True
+
+        # Relax collision check close to the robot start region:
+        # only the center cell is considered, instead of strict 2x2 compensation.
+        if self.robot_pose is not None:
+            robot_x, robot_y = self.to_index(
+                self.robot_pose.pose.pose.position.x,
+                self.robot_pose.pose.pose.position.y,
+            )
+            if (
+                abs(x - robot_x) <= self.start_collision_relax_radius_cells
+                and abs(y - robot_y) <= self.start_collision_relax_radius_cells
+            ):
+                return grid_map[x][y] == 1
+
+        # Default strict check with round-up compensation.
+        neighbors = [(x, y), (x + 1, y), (x + 1, y + 1), (x, y + 1)]
+        for nx, ny in neighbors:
+            if not in_bounds(nx, ny):
+                return True
+            if grid_map[nx][ny] == 1:
+                return True
+        return False
 
     def replanning_func(self):
         if self.spin_up_flag != "done":
