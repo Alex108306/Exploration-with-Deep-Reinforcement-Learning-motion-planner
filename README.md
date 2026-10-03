@@ -21,6 +21,112 @@ Universitat de Girona, Hands-On Planning course.
 
 [![Watch the demo on YouTube](https://img.youtube.com/vi/5KxcCdxkTQc/hqdefault.jpg)](https://www.youtube.com/watch?v=5KxcCdxkTQc)
 
+### Live real-robot run
+
+TurtleBot 2 exploring the lab maze (left) while the occupancy map, frontiers and RRT\* path build up in RViz (right):
+
+[![Live real-robot exploration](Result/Images/demo_preview.gif)](Result/Video/result.mp4)
+
+Full-resolution recording: [`Result/Video/result.mp4`](Result/Video/result.mp4) (1080p, ~36 s).
+Presentation slides: [`Result/Slide/planning.pdf`](Result/Slide/planning.pdf).
+
+---
+
+## System Overview
+
+![Conceptual design](Result/Images/conceptual_design.png)
+
+1. LiDAR scans are fused into an **occupancy grid map**.
+2. **Frontier detection** finds free cells bordering unknown space; **frontier selection** picks the best safe goal.
+3. **RRT\*** plans a collision-free path to that goal and outputs a list of waypoints `(x0, y0) … (x_goal, y_goal)`.
+4. The **RL (SAC) local planner** takes the waypoints, LiDAR, odometry and IMU, and outputs control commands `(v, ω)`.
+
+---
+
+## Frontier-Based Exploration Algorithm
+
+Each exploration cycle runs the following steps:
+
+1. **System check** – map, odometry and the startup spin must be ready before any goal is chosen.
+2. **Failure handling** – keep the current goal while the robot is progressing; reset it when reached, timed out or stuck. Unreachable or low-progress frontier clusters are blacklisted (unless only one cluster remains). If every option is blacklisted, retry once without blacklist filtering.
+3. **Frontier extraction** – detect free cells next to unknown space, then keep only reachable frontier cells.
+4. **Cluster evaluation** – group frontiers into clusters, compute each centroid, and score clusters by *information gain − distance + cluster size*.
+5. **Safe goal generation** – pick a candidate from the best cluster, shift it inward toward free space, and validate clearance, map borders, distance to unknown cells and inflated-map safety.
+
+---
+
+## DRL Local Planner
+
+### Network architecture
+
+![TurtleBot2 SAC network architecture](Result/Images/sac_network_architecture.png)
+
+- **LiDAR preprocessing** – a validity mask (`lidar ≥ 0 → 1`, else `0`) is concatenated with the clamped scan, giving a `(2·N_STACK, LIDAR_DIM)` tensor.
+- **LiDAR CNN** – three `Conv1d` + ReLU layers (32 → 64 → 128 channels, kernels 7/5/5, stride 3), `AdaptiveMaxPool1d(1)`, flatten, and `Linear(128 → 64)` + ReLU.
+- **Fusion** – the 64-d LiDAR feature is concatenated with the robot-state vector and fed to the SAC actor/critic.
+- **Action** – continuous `[linear_vel, angular_vel]`.
+
+### Reward design
+
+$$
+R_{total} = 5r_1 + 3r_2 + 0.5r_3 + 0.3r_4 + r_5 + 0.2r_6 + 0.02r_7 + 1.5r_8 + r_9 + r_{10}
+$$
+
+| # | Term | Definition |
+|---|------|------------|
+| r1 | Go-straight reward | $r_{straight} = \min(v_{lin}, 0)$ |
+| r2 | Waypoint distance progress | $r_{dist} = d_{t-1} - d_t,\; d_t = \lVert p_t - w_{next} \rVert_2$ |
+| r3 | Heading angle progress | $r_{angle} = \lvert\psi_{t-1}\rvert - \lvert\psi_t\rvert$ ($\psi_t$: angle to next waypoint) |
+| r4 | Velocity smoothness penalty | $r_{smooth} = -(\lvert\Delta v_{lin}\rvert + \lvert\Delta\omega\rvert) - \mathbb{1}[\text{direction reversal}]$ |
+| r5 | Collision penalty | $-500$ on collision, else $0$ |
+| r6 | Obstacle proximity penalty | $-1/\min(\text{lidar})$ if $\min(\text{lidar}) < 1.0$ m, else $0$ |
+| r7 | Path following reward | $r_{path} = -0.85\, d_\perp - 0.15\,\lvert\phi\rvert$ |
+| r8 | Turn-or-drive behaviour | $0.4\lvert\omega\rvert - 0.8\lvert v_{lin}\rvert$ if $\lvert\psi\rvert > \pi/3$, else $0$ |
+| r9 | Waypoint reaching bonus | $r_{wp} = 50 \cdot (k+1)/N$ |
+| r10 | Final goal / timeout | $+500$ on goal, $-500$ on timeout |
+
+$d_\perp$: perpendicular distance to the reference path segment; $\phi$: heading error relative to the path direction; $k$: current waypoint index; $N$: number of waypoints.
+
+### Training environment
+
+The policy was trained in a MuJoCo TurtleBot 2 environment with randomized obstacles and RRT\*-style waypoint paths:
+
+<p align="center"><img src="Result/Images/mujoco_training_env.png" width="420" alt="MuJoCo training environment"></p>
+
+### Training results
+
+![SAC training curves](Result/Images/training_curves.png)
+
+Over ~250k steps the goal-reached rate converges to ~1.0, the collision rate drops close to 0, the actor loss decreases steadily, and the mean episode reward rises from about −2500 to a positive plateau.
+
+---
+
+## Real-World Experiment
+
+The full stack was deployed on a TurtleBot 2 in a maze built at Universitat de Girona:
+
+![Real-world maze setup](Result/Images/real_world_setup.jpg)
+
+See the [live run](#live-real-robot-run) above for the result.
+
+---
+
+## Conclusion and Future Work
+
+The proposed global-local planner combines frontier-based exploration with a DRL local planner and runs on a real robot, showing that the system can select useful exploration goals and generate safe motion commands in real-world conditions.
+
+**Future work:** a CI/CD-style learning loop in which the robot keeps learning from every real-world run, not only from simulation.
+
+---
+
+## Task Division
+
+| Elchin Aslanli | Huu Truong Giang Nguyen |
+|----------------|-------------------------|
+| Frontier-based exploration | RL model training |
+| Tests with pose controller | RRT\* planner |
+| Integration of RL model on the real robot | Model tests in MuJoCo environment |
+
 ---
 
 ## Repository Context
@@ -321,6 +427,12 @@ online_motion_planning/
 ├── rviz/
 │   ├── rviz_HOP_sim.rviz
 │   └── rviz_HOP_real.rviz
+├── Models/
+│   └── sac_turtlebot2_real_robot_ver_9.zip
+├── Result/
+│   ├── Images/      # figures used in this README
+│   ├── Slide/       # presentation slides (planning.pdf)
+│   └── Video/       # live real-robot recording (result.mp4)
 ├── test/
 ├── package.xml
 ├── setup.py
